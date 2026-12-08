@@ -1,5 +1,10 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { renderLineQrLanding } from '../lib/line-landing.js';
 import { Hono, type Context } from 'hono';
+import { resolveIgLink, type ResolvedIgLink } from '../lib/ig-link.js';
+import { createLiffQueryReader } from '../lib/liff-query.js';
 import {
+  claimIgLinkToken,
   getFriendByLineUserId,
   getFriendByLineUserIdForAccount,
   createUser,
@@ -50,7 +55,7 @@ function decodeState(encoded: string): string {
   return new TextDecoder().decode(Uint8Array.from(atob(encoded), (ch) => ch.charCodeAt(0)));
 }
 
-const liffRoutes = new Hono<Env>();
+const liffRoutes = createAuthorizedRouter<Env>();
 
 // Persist ig_igsid on the LINE friend and notify IG Harness.
 // Used anywhere a LIFF/OAuth flow resolves with a known IGSID so existing
@@ -58,14 +63,27 @@ const liffRoutes = new Hono<Env>();
 // Returns whether the friend is linked to THIS IGSID after the call (true
 // when written or already identical; false on conflict/error). Callers use
 // the verdict to gate IG-account metadata writes so metadata can't claim an
-// account that contradicts the stored ig_igsid. An empty igParam returns
-// true: no IGSID means no conflict evidence.
+// account that contradicts the stored ig_igsid. A rejected resolution returns
+// false; an absent legacy IGSID preserves metadata-only attribution in off/prefer.
 async function linkIgIgsid(
   c: Context<Env>,
   friendId: string,
-  igParam: string,
+  link: ResolvedIgLink | null,
 ): Promise<boolean> {
+  if (!link) return false;
+  const igParam = link.igsid;
   if (!igParam) return true;
+  if (c.env.IG_LINK_TOKEN_POLICY === 'require') {
+    try {
+      if (!link.token || !await claimIgLinkToken(c.env.DB, link.token.n, friendId, link.token.exp)) {
+        console.warn('[ig-link] replay_rejected');
+        return false;
+      }
+    } catch {
+      console.warn('[ig-link] replay_storage_unavailable');
+      return false;
+    }
+  }
 
   // Only notify IG Harness if this friend is actually linked to this IGSID
   // locally. Writing LINE→IG first then gating the IG→LINE notify prevents
@@ -101,7 +119,7 @@ async function linkIgIgsid(
 
   // A successful IG -> LINE return is itself an engagement milestone. The
   // stable identity/subject keys make repeated LIFF visits harmless.
-  await awardActivityMileage(c.env.DB, {
+  if (link.awardMileage) await awardActivityMileage(c.env.DB, {
     eventType: 'instagram_line_returned',
     source: 'instagram',
     sourceEventId: `${friendId}:${igParam}`,
@@ -326,6 +344,7 @@ liffRoutes.get('/auth/line', async (c) => {
   const utmCampaign = c.req.query('utm_campaign') || '';
   let accountParam = c.req.query('account') || '';
   const uidParam = c.req.query('uid') || ''; // existing user UUID for cross-account linking
+  const igtParam = c.req.query('igt');
   const igParam = c.req.query('ig') || ''; // IG Harness IGSID for cross-platform linking
   const igaParam = c.req.query('iga') || ''; // IG Harness business account id
   const iganParam = c.req.query('igan') || ''; // IG Harness business account @username
@@ -425,6 +444,7 @@ liffRoutes.get('/auth/line', async (c) => {
   if (gateParam) liffParams.set('gate', gateParam);
   const xhParam2 = c.req.query('xh') || '';
   if (xhParam2) liffParams.set('xh', xhParam2);
+  if (igtParam !== undefined) liffParams.set('igt', igtParam);
   if (igParam) liffParams.set('ig', igParam);
   if (igaParam) liffParams.set('iga', igaParam);
   if (iganParam) liffParams.set('igan', iganParam);
@@ -446,7 +466,7 @@ liffRoutes.get('/auth/line', async (c) => {
   // can verify against the correct gate via the correct X Harness instance.
   // Without these, the form falls back to the gateId baked into the form's
   // onSubmitWebhookUrl (which is stale when a form is reused across campaigns).
-  const state = JSON.stringify({ ref, redirect, form: formId, gate: gateParam, xh: xhParam2, gclid, fbclid, twclid, ttclid, utmSource, utmMedium, utmCampaign, account: accountParam || poolAccount, uid: uidParam, ig: igParam, iga: igaParam, igan: iganParam });
+  const state = JSON.stringify({ ref, redirect, form: formId, gate: gateParam, xh: xhParam2, gclid, fbclid, twclid, ttclid, utmSource, utmMedium, utmCampaign, account: accountParam || poolAccount, uid: uidParam, igt: igtParam, ig: igParam, iga: igaParam, igan: iganParam });
   const encodedState = encodeState(state);
   const loginUrl = new URL('https://access.line.me/oauth2/v2.1/authorize');
   loginUrl.searchParams.set('response_type', 'code');
@@ -469,6 +489,7 @@ liffRoutes.get('/auth/line', async (c) => {
   if (xhParam2) qrParams.set('xh', xhParam2);
   if (uidParam) qrParams.set('uid', uidParam);
   if (accountParam) qrParams.set('account', accountParam);
+  if (igtParam !== undefined) qrParams.set('igt', igtParam);
   if (igParam) qrParams.set('ig', igParam);
   if (igaParam) qrParams.set('iga', igaParam);
   if (iganParam) qrParams.set('igan', iganParam);
@@ -523,39 +544,7 @@ liffRoutes.get('/auth/line', async (c) => {
   }
 
   // PC: show QR code page
-  return c.html(`<!DOCTYPE html>
-<html lang="ja">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>LINE で開く</title>
-  <style>
-    *{margin:0;padding:0;box-sizing:border-box}
-    body{font-family:'Hiragino Sans','Helvetica Neue',system-ui,sans-serif;background:#f5f7f5;display:flex;justify-content:center;align-items:center;min-height:100vh}
-    .card{background:#fff;border-radius:20px;box-shadow:0 2px 20px rgba(0,0,0,0.06);text-align:center;max-width:480px;width:90%;padding:48px;border:1px solid rgba(0,0,0,0.04)}
-    .line-icon{width:48px;height:48px;margin:0 auto 20px}
-    .line-icon svg{width:48px;height:48px}
-    .msg{font-size:15px;color:#444;font-weight:500;margin-bottom:32px;line-height:1.6}
-    .qr{background:#f9f9f9;border-radius:16px;padding:24px;display:inline-block;margin-bottom:24px;border:1px solid rgba(0,0,0,0.04)}
-    .qr img{display:block;width:240px;height:240px}
-    .hint{font-size:13px;color:#999;line-height:1.6}
-    .footer{font-size:11px;color:#bbb;margin-top:24px;line-height:1.5}
-  </style>
-</head>
-<body>
-  <div class="card">
-    <div class="line-icon">
-      <svg viewBox="0 0 48 48" fill="none"><rect width="48" height="48" rx="12" fill="#06C755"/><path d="M24 12C17.37 12 12 16.58 12 22.2c0 3.54 2.35 6.65 5.86 8.47-.2.74-.76 2.75-.87 3.17-.14.55.2.54.42.39.18-.12 2.84-1.88 4-2.65.84.13 1.7.22 2.59.22 6.63 0 12-4.58 12-10.2S30.63 12 24 12z" fill="#fff"/></svg>
-    </div>
-    <p class="msg">スマートフォンで QR コードを読み取ってください</p>
-    <div class="qr">
-      <img src="/api/qr?size=240x240&data=${encodeURIComponent(qrUrl)}" alt="QR Code">
-    </div>
-    <p class="hint">LINE アプリのカメラまたは<br>スマートフォンのカメラで読み取れます</p>
-    <p class="footer">友だち追加で全機能を無料体験できます</p>
-  </div>
-</body>
-</html>`);
+  return c.html(renderLineQrLanding(qrUrl));
 });
 
 /**
@@ -569,23 +558,25 @@ liffRoutes.get('/auth/line', async (c) => {
  * Same query params as /auth/line. No HTML rendering, no smart logic.
  */
 liffRoutes.get('/auth/oauth', async (c) => {
-  const ref = c.req.query('ref') || '';
-  const redirect = c.req.query('redirect') || '';
-  const formId = c.req.query('form') || '';
-  const gateParam = c.req.query('gate') || '';
-  const xhParam = c.req.query('xh') || '';
-  const gclid = c.req.query('gclid') || '';
-  const fbclid = c.req.query('fbclid') || '';
-  const twclid = c.req.query('twclid') || '';
-  const ttclid = c.req.query('ttclid') || '';
-  const utmSource = c.req.query('utm_source') || '';
-  const utmMedium = c.req.query('utm_medium') || '';
-  const utmCampaign = c.req.query('utm_campaign') || '';
-  const accountParam = c.req.query('account') || '';
-  const uidParam = c.req.query('uid') || '';
-  const igParam = c.req.query('ig') || '';
-  const igaParam = c.req.query('iga') || '';
-  const iganParam = c.req.query('igan') || '';
+  const q = createLiffQueryReader((key) => c.req.query(key));
+  const ref = q('ref');
+  const redirect = q('redirect');
+  const formId = q('form');
+  const gateParam = q('gate');
+  const xhParam = q('xh');
+  const gclid = q('gclid');
+  const fbclid = q('fbclid');
+  const twclid = q('twclid');
+  const ttclid = q('ttclid');
+  const utmSource = q('utm_source');
+  const utmMedium = q('utm_medium');
+  const utmCampaign = q('utm_campaign');
+  const accountParam = q('account');
+  const uidParam = q('uid');
+  const igtParam = q.optional('igt');
+  const igParam = q('ig');
+  const igaParam = q('iga');
+  const iganParam = q('igan');
   let poolAccount = '';
   const baseUrl = new URL(c.req.url).origin;
 
@@ -595,7 +586,7 @@ liffRoutes.get('/auth/oauth', async (c) => {
     const account = await getLineAccountByChannelId(c.env.DB, accountParam);
     if (account?.login_channel_id) channelId = account.login_channel_id;
   } else {
-    const poolSlug = c.req.query('pool') || 'main';
+    const poolSlug = q('pool') || 'main';
     const pool = await getTrafficPoolBySlug(c.env.DB, poolSlug);
     if (pool) {
       const account = await getRandomPoolAccount(c.env.DB, pool.id);
@@ -627,7 +618,7 @@ liffRoutes.get('/auth/oauth', async (c) => {
     ref, redirect, form: formId, gate: gateParam, xh: xhParam,
     gclid, fbclid, twclid, ttclid,
     utmSource, utmMedium, utmCampaign,
-    account: accountParam || poolAccount, uid: uidParam, ig: igParam,
+    account: accountParam || poolAccount, uid: uidParam, igt: igtParam, ig: igParam,
     iga: igaParam, igan: iganParam,
   });
   const encodedState = encodeState(state);
@@ -667,6 +658,7 @@ liffRoutes.get('/auth/callback', async (c) => {
   let utmCampaign = '';
   let accountParam = '';
   let uidParam = '';
+  let igtParam: unknown;
   let igParam = '';
   let igaParam = '';
   let iganParam = '';
@@ -687,6 +679,7 @@ liffRoutes.get('/auth/callback', async (c) => {
     accountParam = parsed.account || '';
     uidParam = parsed.uid || '';
     igParam = parsed.ig || '';
+    igtParam = parsed.igt;
     igaParam = parsed.iga || '';
     iganParam = parsed.igan || '';
   } catch {
@@ -801,8 +794,9 @@ liffRoutes.get('/auth/callback', async (c) => {
     // IG cross-platform UUID linkage (OAuth path — new friends & returning users
     // going through /auth/callback). Existing friends who bypass OAuth hit the
     // same helper from /api/liff/link and /api/liff/send-form-link.
-    const igLinkOk = await linkIgIgsid(c, friend.id, igParam);
-    if (igLinkOk) await saveIgAccountMeta(db, friend.id, igaParam, iganParam);
+    const igLink = await resolveIgLink(c.env, { ig: igParam, igt: igtParam });
+    const igLinkOk = await linkIgIgsid(c, friend.id, igLink);
+    if (igLinkOk) await saveIgAccountMeta(db, friend.id, igLink?.token ? igLink.token.iga || '' : igaParam, iganParam);
 
     // Create or find user → link
     let userId: string | null = null;
@@ -1183,6 +1177,7 @@ liffRoutes.post('/api/liff/link', async (c) => {
       existingUuid?: string;
       crossAccountToken?: string;
       ig?: string;
+      igt?: string;
       iga?: string;
       igan?: string;
     }>();
@@ -1259,8 +1254,9 @@ liffRoutes.post('/api/liff/link', async (c) => {
     // IG cross-link: runs regardless of already-linked vs new-link branch so
     // existing friends still get ig_igsid wired when they hit this endpoint
     // from a reward DM.
-    const igLinkOk = await linkIgIgsid(c, friend.id, body.ig || '');
-    if (igLinkOk) await saveIgAccountMeta(db, friend.id, body.iga || '', body.igan || '');
+    const igLink = await resolveIgLink(c.env, body);
+    const igLinkOk = await linkIgIgsid(c, friend.id, igLink);
+    if (igLinkOk) await saveIgAccountMeta(db, friend.id, igLink?.token ? igLink.token.iga || '' : body.iga || '', body.igan || '');
 
     if (linkedUserId) {
       // Still save ref even if already linked (but never persist xh: tokens as ref_code)
@@ -1784,7 +1780,7 @@ async function resolveXHarnessToken(
 // Security: requires idToken to verify the caller is the actual LINE user
 liffRoutes.post('/api/liff/send-form-link', async (c) => {
   try {
-    const { lineUserId, formId, idToken, ref, gate, xh, ig, iga, igan } = await c.req.json<{
+    const { lineUserId, formId, idToken, ref, gate, xh, ig, igt, iga, igan } = await c.req.json<{
       lineUserId: string;
       formId: string;
       idToken?: string;
@@ -1792,6 +1788,7 @@ liffRoutes.post('/api/liff/send-form-link', async (c) => {
       gate?: string;
       xh?: string;
       ig?: string;
+      igt?: string;
       iga?: string;
       igan?: string;
     }>();
@@ -1843,8 +1840,9 @@ liffRoutes.post('/api/liff/send-form-link', async (c) => {
 
     // IG cross-link for LIFF flows that hit this endpoint (existing friends
     // tapping a reward DM URL).
-    const igLinkOk = await linkIgIgsid(c, friend.id, ig || '');
-    if (igLinkOk) await saveIgAccountMeta(db, friend.id, iga || '', igan || '');
+    const igLink = await resolveIgLink(c.env, { ig, igt });
+    const igLinkOk = await linkIgIgsid(c, friend.id, igLink);
+    if (igLinkOk) await saveIgAccountMeta(db, friend.id, igLink?.token ? igLink.token.iga || '' : iga || '', igan || '');
 
     // Build form LIFF URL using the friend's account liff_id (multi-account aware)
     // Append gate/xh so the form can verify against the correct campaign gate
