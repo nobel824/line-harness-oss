@@ -1,3 +1,4 @@
+import { apiErrorMessage } from './api-error-message'
 import type {
   Friend,
   Tag,
@@ -34,6 +35,31 @@ import type {
   PoolAccount,
 } from '@line-crm/shared'
 import { getApiBase } from './api-base'
+
+/** Per-account delivery-health snapshot for the dashboard cards. */
+export type AccountDeliveryHealth = {
+  lineAccountId: string
+  name: string
+  quota: {
+    type: string | null
+    limit: number | null
+    consumption: number | null
+    remaining: number | null
+  }
+  quotaAlert: boolean
+  insight: {
+    /** 'unready' = LINE がまだ前日分を集計していない状態（失敗とは別物） */
+    status: 'ready' | 'unready' | 'error'
+    date: string | null
+    followers: number | null
+    targetedReaches: number | null
+    blocks: number | null
+    followersDelta: number | null
+    blocksDelta: number | null
+  }
+  messagesThisMonth: number | null
+  errors: string[]
+}
 
 /** Affiliate offer (案件) as returned by the worker. */
 export type AffiliateOffer = {
@@ -72,7 +98,12 @@ export type ApiBroadcast = Omit<Broadcast, 'targetType'> & {
   dedupPriority: string[] | null;
   failedAccountIds: string[] | null;
   trackLinks: boolean;
+<<<<<<< HEAD
   segmentConditions?: string | null;
+=======
+  /** Saved include/exclude conditions; honoured by send, scheduler and preview-count. */
+  segmentConditions?: import('@/components/broadcasts/segment-conditions').SegmentCondition | null;
+>>>>>>> upstream/main
 };
 
 /** Question type for `/forms` fields — matches the worker/client submission consumers. */
@@ -207,17 +238,20 @@ export function setCsrfToken(token: string | undefined | null): void {
 const MUTATING_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 /**
- * Non-2xx API responses. message keeps the legacy `API error: <status>` shape
- * (existing catch blocks render e.message), while `status` lets callers
- * branch on the code without parsing the string.
+ * Non-2xx API responses. Existing catch blocks render e.message, so the message
+ * is the user-facing explanation with what to do next (see api-error-message.ts);
+ * `status` and `code` (the server's `error` field) let callers branch without
+ * parsing the string.
  */
 export class ApiError extends Error {
   readonly status: number
+  readonly code?: string
 
-  constructor(status: number) {
-    super(`API error: ${status}`)
+  constructor(status: number, code?: string) {
+    super(apiErrorMessage(status, code))
     this.name = 'ApiError'
     this.status = status
+    if (typeof code === 'string') this.code = code
   }
 }
 
@@ -238,7 +272,11 @@ export async function fetchApi<T>(path: string, options?: RequestInit): Promise<
       ...options?.headers,
     },
   })
-  if (!res.ok) throw new ApiError(res.status)
+  if (!res.ok) {
+    // The server's `error` field names the blocker; non-JSON bodies keep the status-only message.
+    const payload = await res.json().catch(() => null) as { error?: string } | null
+    throw new ApiError(res.status, payload?.error)
+  }
   if (res.status === 204) return undefined as T
   return res.json() as Promise<T>
 }
@@ -576,6 +614,7 @@ export const api = {
         scheduledAt?: string | null
         segmentConditions?: string | null
         trackLinks?: boolean
+        segmentConditions?: import('@/components/broadcasts/segment-conditions').SegmentCondition | null
       }
     ) =>
       fetchApi<ApiResponse<ApiBroadcast>>(`/api/broadcasts/${id}`, {
@@ -707,8 +746,24 @@ export const api = {
   lineAccounts: {
     list: () =>
       fetchApi<ApiResponse<LineAccount[]>>('/api/line-accounts'),
+    deliveryHealth: () =>
+      fetchApi<ApiResponse<{ insightDate: string; accounts: AccountDeliveryHealth[] }>>(
+        '/api/line-accounts/delivery-health',
+      ),
     get: (id: string) =>
       fetchApi<ApiResponse<LineAccount>>(`/api/line-accounts/${id}`),
+    // LINE Developers の Webhook URL をこの Worker の URL に自動設定する（owner のみ）。
+    // 別の URL が設定済みのときは 409 になるので、confirm=true で再実行して上書きする。
+    setWebhookEndpoint: (id: string, confirm = false) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; endpoint?: string; expectedUrl?: string }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
+        { method: 'PUT', body: JSON.stringify({ confirm }) },
+      ),
+    // 読み取りだけの再確認（設定は書き換えない）。
+    checkWebhookEndpoint: (id: string) =>
+      fetchApi<ApiResponse<{ status: 'ok' | 'fail' | 'unknown'; warning?: string; active?: boolean | null; matches?: boolean | null }>>(
+        `/api/line-accounts/${id}/webhook-endpoint`,
+      ),
     create: (data: {
       channelId: string;
       name: string;
@@ -761,6 +816,14 @@ export const api = {
         body: JSON.stringify(data),
       })
     },
+    // 接続前の実接続テスト。何も保存しない。失敗時は reason（日本語化は line-credentials.ts）
+    verifyCredentials: (data: { channelId: string; channelSecret: string; channelAccessToken: string }) =>
+      fetchApi<{
+        success: boolean
+        reason?: 'token_invalid' | 'secret_mismatch' | 'channel_id_mismatch' | 'credentials_mismatch' | 'network' | 'bad_format'
+        data?: { displayName: string | null; basicId: string | null; pictureUrl: string | null }
+        error?: string
+      }>('/api/line-accounts/verify-credentials', { method: 'POST', body: JSON.stringify(data) }),
     delete: (id: string) =>
       fetchApi<ApiResponse<null>>(`/api/line-accounts/${id}`, { method: 'DELETE' }),
     updateOrder: (ordered: Array<{ id: string; displayOrder: number }>) =>
@@ -1340,7 +1403,7 @@ export const api = {
         minWaitMinutes?: number;
         page?: number;
         pageSize?: number;
-      }) => {
+      }, request?: Pick<RequestInit, 'signal'>) => {
         const p = new URLSearchParams();
         if (opts?.q) p.set('q', opts.q);
         if (opts?.account) p.set('account', opts.account);
@@ -1364,14 +1427,14 @@ export const api = {
             lastIncomingType: string;
             lastIncomingContent: string;
           }>;
-        }>>(`/api/inbox/unanswered${qs ? `?${qs}` : ''}`);
+        }>>(`/api/inbox/unanswered${qs ? `?${qs}` : ''}`, request);
       },
-      count: () =>
+      count: (request?: Pick<RequestInit, 'signal'>) =>
         fetchApi<ApiResponse<{
           total: number;
           byAccount: Array<{ accountId: string; accountName: string; count: number }>;
           oldestWaitMinutes: number | null;
-        }>>('/api/inbox/unanswered/count'),
+        }>>('/api/inbox/unanswered/count', request),
     },
   },
   richMenuGroups: {
@@ -1959,7 +2022,7 @@ export const bookingApi = {
     fetchApi<{
       connection: BookingGoogleCalendarConnection | null;
       service_account: { configured: boolean; email: string | null };
-      oauth: { configured: boolean };
+      oauth: { configured: boolean; managed?: boolean };
     }>(withAccount(`/api/booking/admin/staff/${staffId}/google-calendar`, accountId)),
   startGoogleCalendarOAuth: (accountId: string, staffId: string) =>
     fetchApi<{ authorization_url: string }>(
