@@ -26,3 +26,8 @@ tasks/_review/
 
 # Claude Code local dev-server config (machine-local paths)
 .claude/launch.json
+
+.pnpm-store/
+playwright-report/
+test-results/
+__pycache__/
