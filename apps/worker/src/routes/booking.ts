@@ -1,3 +1,7 @@
+import { createAuthorizedRouter } from '../middleware/authorized-router.js';
+import { timingSafeEqualString } from '@line-crm/shared';
+import { getCookie, setCookie, deleteCookie } from 'hono/cookie';
+import { calendarCredentialsFromEnv, calendarBrokerAvailable, calendarBrokerRequest, isBrokerRefreshToken } from '../services/google-calendar-broker.js';
 // Booking feature HTTP routes.
 //
 // LIFF-facing endpoints live under /api/liff/booking/* (auth-bypassed by
@@ -39,23 +43,18 @@ import {
   buildGoogleOAuthAuthorizationUrl,
   exchangeGoogleOAuthCode,
   googleOAuthConfigured,
+  directGoogleOAuthConfigured,
   revokeGoogleOAuthToken,
   signGoogleOAuthState,
   verifyGoogleOAuthState,
 } from '../services/google-oauth.js';
 
-const booking = new Hono<Env>();
+const booking = createAuthorizedRouter<Env>();
 const GOOGLE_OAUTH_CALLBACK_PATH = '/api/booking/google-calendar/oauth/callback';
 const GOOGLE_OAUTH_STATE_TTL_MS = 10 * 60_000;
 
-function googleCredentials(env: Env['Bindings']) {
-  return {
-    email: env.GOOGLE_SERVICE_ACCOUNT_EMAIL,
-    privateKey: env.GOOGLE_SERVICE_ACCOUNT_PRIVATE_KEY,
-    oauthClientId: env.GOOGLE_OAUTH_CLIENT_ID,
-    oauthClientSecret: env.GOOGLE_OAUTH_CLIENT_SECRET,
-  };
-}
+const googleCredentials = calendarCredentialsFromEnv;
+const GOOGLE_BROKER_COOKIE = '__Host-google-calendar-state';
 
 function googleOAuthRedirectUri(requestUrl: string): string {
   return new URL(GOOGLE_OAUTH_CALLBACK_PATH, requestUrl).toString();
@@ -211,6 +210,13 @@ async function verifyCallerLineUserId(c: Context<Env>): Promise<string | null> {
     }
   }
   return null;
+}
+
+// 「有効」の値は、管理画面が 1/0、API 利用者が true/false を送る。どちらも受ける
+// （文字列の "1"/"0"/"true"/"false" も）。省略や解釈できない値は ON（従来どおりの既定）。
+export function toActiveFlag(value: unknown): 0 | 1 {
+  if (value === false || value === 0 || value === '0' || value === 'false') return 0;
+  return 1;
 }
 
 async function resolveAccountIdAdmin(c: Context<Env>): Promise<string | null> {
@@ -631,6 +637,7 @@ booking.post('/api/booking/admin/menus', async (c) => {
     buffer_after_minutes?: number;
     base_price: number;
     sort_order?: number;
+    is_active?: boolean | number | string;
     auto_tag_id?: string | null;
   }>();
   const autoTagId = (b.auto_tag_id ?? '').trim() === '' ? null : (b.auto_tag_id as string);
@@ -646,8 +653,9 @@ booking.post('/api/booking/admin/menus', async (c) => {
     .prepare(
       `INSERT INTO menus
         (id, line_account_id, name, category_label, description,
-         duration_minutes, buffer_after_minutes, base_price, sort_order, auto_tag_id)
-       VALUES (?,?,?,?,?,?,?,?,?,?)`,
+         duration_minutes, buffer_after_minutes, base_price, sort_order, auto_tag_id,
+         is_active)
+       VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
     )
     .bind(
       id,
@@ -660,6 +668,7 @@ booking.post('/api/booking/admin/menus', async (c) => {
       b.base_price,
       b.sort_order ?? 0,
       autoTagId,
+      toActiveFlag(b.is_active),
     )
     .run();
   return c.json({ id }, 201);
@@ -677,7 +686,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
     buffer_after_minutes?: number;
     base_price: number;
     sort_order?: number;
-    is_active?: boolean;
+    is_active?: boolean | number | string;
     auto_tag_id?: string | null;
   }>();
   // PUT は古いクライアントが auto_tag_id フィールドを送らない場合がある。`undefined` を
@@ -712,7 +721,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
         b.buffer_after_minutes ?? 0,
         b.base_price,
         b.sort_order ?? 0,
-        b.is_active === false ? 0 : 1,
+        toActiveFlag(b.is_active),
         autoTagId,
         id,
         accountId,
@@ -736,7 +745,7 @@ booking.put('/api/booking/admin/menus/:id', async (c) => {
         b.buffer_after_minutes ?? 0,
         b.base_price,
         b.sort_order ?? 0,
-        b.is_active === false ? 0 : 1,
+        toActiveFlag(b.is_active),
         id,
         accountId,
       )
@@ -991,14 +1000,15 @@ booking.post('/api/booking/admin/staff', async (c) => {
     bio?: string | null;
     sort_order?: number;
     is_designation_optional?: boolean;
+    is_active?: boolean | number | string;
   }>();
   const id = crypto.randomUUID();
   await c.env.DB
     .prepare(
       `INSERT INTO staff
         (id, line_account_id, name, display_name, role, profile_image_url, bio,
-         sort_order, is_designation_optional)
-       VALUES (?,?,?,?,?,?,?,?,?)`,
+         sort_order, is_designation_optional, is_active)
+       VALUES (?,?,?,?,?,?,?,?,?,?)`,
     )
     .bind(
       id,
@@ -1010,6 +1020,7 @@ booking.post('/api/booking/admin/staff', async (c) => {
       b.bio ?? null,
       b.sort_order ?? 0,
       b.is_designation_optional ? 1 : 0,
+      toActiveFlag(b.is_active),
     )
     .run();
   return c.json({ id }, 201);
@@ -1027,7 +1038,7 @@ booking.put('/api/booking/admin/staff/:id', async (c) => {
     bio?: string | null;
     sort_order?: number;
     is_designation_optional?: boolean;
-    is_active?: boolean;
+    is_active?: boolean | number | string;
   }>();
   await c.env.DB
     .prepare(
@@ -1045,7 +1056,7 @@ booking.put('/api/booking/admin/staff/:id', async (c) => {
       b.bio ?? null,
       b.sort_order ?? 0,
       b.is_designation_optional ? 1 : 0,
-      b.is_active === false ? 0 : 1,
+      toActiveFlag(b.is_active),
       id,
       accountId,
     )
@@ -1213,7 +1224,14 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
   if (!googleOAuthConfigured(credentials)) {
     return c.json({ error: 'google_oauth_not_configured' }, 503);
   }
+  const broker = !directGoogleOAuthConfigured(credentials);
+  if (broker && !await calendarBrokerAvailable(credentials)) {
+    return c.json({ error: 'google_calendar_temporarily_unavailable' }, 503);
+  }
+  const browserNonce = broker ? crypto.randomUUID() : undefined;
   const state = await signGoogleOAuthState({
+    broker,
+    browserNonce,
     accountId,
     staffId,
     expiresAt: Date.now() + GOOGLE_OAUTH_STATE_TTL_MS,
@@ -1222,6 +1240,11 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
       return resolveCorsOrigin(c.env, origin, c.req.url) === origin ? origin : undefined;
     })(),
   }, c.env.API_KEY);
+  if (broker) {
+    const result = await calendarBrokerRequest<{ authorization_url: string }>(credentials, 'start', { state });
+    setCookie(c, GOOGLE_BROKER_COOKIE, browserNonce!, { httpOnly: true, secure: true, sameSite: 'Lax', path: '/', maxAge: 600 });
+    return c.json(result);
+  }
   const authorizationUrl = buildGoogleOAuthAuthorizationUrl({
     clientId: credentials.oauthClientId!,
     redirectUri: googleOAuthRedirectUri(c.req.url),
@@ -1233,12 +1256,20 @@ booking.post('/api/booking/admin/staff/:id/google-calendar/oauth/start', async (
 // Google redirects here without an admin Authorization header. authMiddleware has a narrow
 // GET-only exception for this exact path; signed state binds the callback to staff/account.
 booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
+  c.header('Cache-Control', 'no-store');
+  c.header('Referrer-Policy', 'no-referrer');
   let staffId: string | null = null;
   let adminOrigin: string | undefined;
   try {
     const state = c.req.query('state');
     if (!state) throw new Error('google_oauth_state_missing');
     const payload = await verifyGoogleOAuthState(state, c.env.API_KEY);
+    if (payload.broker) {
+      if (!payload.browserNonce || !await timingSafeEqualString(getCookie(c, GOOGLE_BROKER_COOKIE), payload.browserNonce)) {
+        throw new Error('google_oauth_browser_mismatch');
+      }
+      deleteCookie(c, GOOGLE_BROKER_COOKIE, { path: '/', secure: true });
+    }
     staffId = payload.staffId;
     adminOrigin = payload.adminOrigin;
     if (c.req.query('error')) {
@@ -1246,18 +1277,25 @@ booking.get(GOOGLE_OAUTH_CALLBACK_PATH, async (c) => {
     }
     const code = c.req.query('code');
     const credentials = googleCredentials(c.env);
-    if (!code || !googleOAuthConfigured(credentials)) {
+    const ticket = c.req.query('broker_ticket');
+    if (!(payload.broker ? ticket : code) || !googleOAuthConfigured(credentials)) {
       throw new Error('google_oauth_callback_invalid');
     }
     if (!(await assertStaffInAccount(c.env.DB, payload.staffId, payload.accountId))) {
       throw new Error('google_oauth_staff_invalid');
     }
-    const token = await exchangeGoogleOAuthCode({
-      code,
+    const token = payload.broker
+      ? await calendarBrokerRequest<{ accessToken: string; refreshToken: string; expiresIn: number; state: string }>(credentials, 'token', { action: 'redeem', ticket: ticket! })
+      : await exchangeGoogleOAuthCode({
+      code: code!,
       clientId: credentials.oauthClientId!,
       clientSecret: credentials.oauthClientSecret!,
       redirectUri: googleOAuthRedirectUri(c.req.url),
     });
+
+    if (payload.broker && (!('state' in token) || typeof token.state !== 'string' || !await timingSafeEqualString(token.state, state) || !isBrokerRefreshToken(token.refreshToken))) {
+      throw new Error('google_oauth_handoff_mismatch');
+    }
 
     // Verify the granted account immediately before persisting the long-lived token.
     const client = new GoogleCalendarClient({ calendarId: 'primary', accessToken: token.accessToken });
@@ -1344,7 +1382,8 @@ booking.get('/api/booking/admin/staff/:id/google-calendar', async (c) => {
       email: c.env.GOOGLE_SERVICE_ACCOUNT_EMAIL ?? null,
     },
     oauth: {
-      configured: googleOAuthConfigured(googleCredentials(c.env)),
+      configured: directGoogleOAuthConfigured(googleCredentials(c.env)) || await calendarBrokerAvailable(googleCredentials(c.env)),
+      managed: Boolean(c.env.GOOGLE_CALENDAR_TENANT_ID),
     },
   });
 });
@@ -1432,8 +1471,16 @@ booking.delete('/api/booking/admin/staff/:id/google-calendar', async (c) => {
   if (connection?.auth_type === 'oauth') {
     const token = connection.refresh_token ?? connection.access_token;
     if (token) {
-      await revokeGoogleOAuthToken(token).catch((error) =>
-        console.error('Google OAuth revoke failed during disconnect:', error));
+      try {
+        if (isBrokerRefreshToken(token)) {
+          await calendarBrokerRequest(googleCredentials(c.env), 'token', { action: 'revoke', refreshToken: token });
+        } else {
+          await revokeGoogleOAuthToken(token);
+        }
+      } catch {
+        // Keep the credential so a failed revocation can be retried.
+        return c.json({ error: 'google_calendar_disconnect_failed' }, 502);
+      }
     }
   }
   await c.env.DB
@@ -1648,7 +1695,9 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const id = c.req.param('id');
   const b = await c.req.json<{ action: BookingAction }>();
   const row = await c.env.DB
-    .prepare(`SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`)
+    .prepare(
+      `SELECT id, status, starts_at FROM bookings WHERE id = ? AND line_account_id = ?`,
+    )
     .bind(id, accountId)
     .first<{ id: string; status: BookingStatus; starts_at: string }>();
   if (!row) return c.json({ error: 'not_found' }, 404);
@@ -1658,14 +1707,36 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
   const next = nextStatus(row.status, b.action);
   // 条件付き UPDATE: 同時 PATCH の race を防ぐ。changes=0 のときは別オペレータが先に
   // 状態を変えたので 409 を返し、副作用（reminders 作成・通知）は走らせない。
-  const updateResult = await c.env.DB
-    .prepare(
-      `UPDATE bookings SET status = ?, decided_at = ?,
-                            updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
-        WHERE id = ? AND status = ?`,
-    )
-    .bind(next, new Date().toISOString(), id, row.status)
-    .run();
+  const db = c.env.DB;
+  const decidedAt = new Date().toISOString();
+  const updateBooking = db.prepare(
+    `UPDATE bookings SET status = ?, decided_at = ?,
+                         updated_at = strftime('%Y-%m-%dT%H:%M:%f', 'now', '+9 hours')
+       WHERE id = ? AND status = ?`,
+  ).bind(next, decidedAt, id, row.status);
+  const isCancellation = next === 'cancelled' || next === 'expired';
+  // Read the current event link inside the transaction. Guard each reminder
+  // update with the same transition condition, then change the booking last.
+  const currentBooking = 'SELECT external_event_id FROM bookings WHERE id = ? AND status = ?';
+  const updateResult = isCancellation
+    ? (await db.batch([
+      db.prepare(
+        `UPDATE booking_reminders SET status='cancelled'
+          WHERE booking_id = ? AND status = 'pending' AND EXISTS (${currentBooking})`,
+      ).bind(id, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultation_reminders SET status='cancelled', updated_at=?
+          WHERE consultation_id = (
+            SELECT id FROM meet_consultations WHERE external_event_id = (${currentBooking})
+          ) AND status IN ('pending','failed')`,
+      ).bind(decidedAt, id, row.status),
+      db.prepare(
+        `UPDATE meet_consultations SET status='cancelled', updated_at=?
+          WHERE external_event_id = (${currentBooking})`,
+      ).bind(decidedAt, id, row.status),
+      updateBooking,
+    ]))[3]
+    : await updateBooking.run();
   if ((updateResult.meta?.changes ?? 0) === 0) {
     return c.json({ error: 'concurrent_update' }, 409);
   }
@@ -1692,13 +1763,7 @@ booking.patch('/api/booking/admin/requests/:id', async (c) => {
         console.error('booking notify (rejected) failed:', err),
       ),
     );
-  } else if (next === 'cancelled' || next === 'expired') {
-    await c.env.DB
-      .prepare(
-        `UPDATE booking_reminders SET status='cancelled' WHERE booking_id = ? AND status = 'pending'`,
-      )
-      .bind(id)
-      .run();
+  } else if (isCancellation) {
     c.executionCtx.waitUntil(
       removeBookingFromGoogle(c.env.DB, googleCredentials(c.env), id).catch((error) =>
         console.error('Google Calendar delete failed:', error),
