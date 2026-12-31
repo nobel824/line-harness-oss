@@ -1,3 +1,6 @@
+import { recordStepDeliveryError, describeStepDeliveryError } from './step-delivery-errors.js';
+import { parseMessageGroup, packMessageItems } from '@line-crm/shared';
+import { buildMessages, messagesToLogPayload } from './message-group.js';
 import { extractFlexAltText } from '../utils/flex-alt-text.js';
 import {
   getFriendScenariosDueForDelivery,
@@ -21,6 +24,7 @@ import type { LineClient } from '@line-crm/line-sdk';
 import type { Message } from '@line-crm/line-sdk';
 import { jitterDeliveryTime, addJitter, sleep } from './stealth.js';
 import { getQuotaUsage, quotaEnabled, type QuotaEnv } from './quota.js';
+import { fireEvent } from './event-bus.js';
 
 /**
  * Replace template variables in message content.
@@ -40,11 +44,15 @@ export function expandVariables(
   messageType?: string,
   liffId?: string | null,
 ): string {
+  const group = parseMessageGroup(content);
+  if (group) return packMessageItems(group.map(item => ({ ...item, messageContent: expandVariables(item.messageContent, friend, apiOrigin, item.messageType, liffId) }))).messageContent;
+  // Substitutions inside JSON strings must keep quotes, slashes and newlines escaped.
+  const encode = (value: string) => messageType === 'flex' || messageType === 'image' ? JSON.stringify(value).slice(1, -1) : value;
   let result = content;
-  result = result.replace(/\{\{name\}\}/g, friend.display_name || '');
-  result = result.replace(/\{\{uid\}\}/g, friend.user_id || '');
-  result = result.replace(/\{\{friend_id\}\}/g, friend.id);
-  result = result.replace(/\{\{ref\}\}/g, friend.ref_code || '');
+  result = result.replace(/\{\{name\}\}/g, () => encode(friend.display_name || ''));
+  result = result.replace(/\{\{uid\}\}/g, () => encode(friend.user_id || ''));
+  result = result.replace(/\{\{friend_id\}\}/g, () => encode(friend.id));
+  result = result.replace(/\{\{ref\}\}/g, () => encode(friend.ref_code || ''));
   // Conditional block: {{#if_ref}}...{{/if_ref}} — only shown if ref_code exists
   if (friend.ref_code) {
     result = result.replace(/\{\{#if_ref\}\}([\s\S]*?)\{\{\/if_ref\}\}/g, '$1');
@@ -73,7 +81,7 @@ export function expandVariables(
   result = result.replace(/\{\{metadata\.([^}]+)\}\}/g, (_match, key) => {
     const val = meta[key];
     if (val == null) return '';
-    return Array.isArray(val) ? val.join(', ') : String(val);
+    return encode(Array.isArray(val) ? val.join(', ') : String(val));
   });
   // {{form_url:FORM_ID}} → フォームの公開 URL。
   //
@@ -84,14 +92,14 @@ export function expandVariables(
   // 「リンクが消えたメッセージ」が本人に届いてしまい、気づけない。
   if (liffId) {
     result = result.replace(/\{\{form_url:([^}]+)\}\}/g, (_match, formId) => {
-      return `https://liff.line.me/${liffId}?page=form&id=${String(formId).trim()}`;
+      return encode(`https://liff.line.me/${liffId}?page=form&id=${String(formId).trim()}`);
     });
   }
   if (apiOrigin) {
     result = result.replace(/\{\{auth_url:([^}]+)\}\}/g, (_match, channelId) => {
       const params = new URLSearchParams({ account: channelId, ref: 'cross-link' });
       if (friend.user_id) params.set('uid', friend.user_id);
-      return `${apiOrigin}/auth/line?${params.toString()}`;
+      return encode(`${apiOrigin}/auth/line?${params.toString()}`);
     });
   }
   return result;
@@ -128,7 +136,8 @@ export function getLineApiErrorStatus(err: unknown): number | null {
 
 export function isPermanentLineDeliveryError(err: unknown): boolean {
   const status = getLineApiErrorStatus(err);
-  return status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status);
+  const monthlyLimit = status === 429 && describeStepDeliveryError(err).reason === 'monthly_message_limit';
+  return monthlyLimit || (status !== null && status >= 400 && status < 500 && ![408, 409, 429].includes(status));
 }
 
 export async function processStepDeliveries(
@@ -172,24 +181,29 @@ export async function processStepDeliveries(
     if (sendCount >= sendBudget || attemptCount >= MAX_ATTEMPTS_PER_CRON) break;
     const fs = dueFriendScenarios[i];
     attemptCount++;
+    // Filled in by processSingleDelivery once the delivery account is known,
+    // so a failure diagnostic is filed under that account.
+    const deliveryContext: StepDeliveryContext = { lineAccountId: null };
     try {
       // Stealth: add small random delay between deliveries to avoid burst patterns
       if (i > 0) {
         await sleep(addJitter(50, 200));
       }
-      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl);
+      const sent = await processSingleDelivery(db, lineClient, fs, workerUrl, deliveryContext);
       if (sent) sendCount++;
     } catch (err) {
       console.error(`Error processing friend_scenario ${fs.id}:`, err);
       // A permanent LINE 4xx (invalid/unreachable recipient, invalid payload,
       // unauthorized channel, etc.) must not be recovered and retried forever.
-      // 408/409/429 are transient and retain the existing 5-minute recovery.
+      // 408/409 and rate-limit 429 retain the existing recovery. A confirmed
+      // monthly-quota 429 needs operator review before resuming stale steps.
       if (isPermanentLineDeliveryError(err)) {
         await pauseFriendScenarioDelivery(db, fs.id);
         console.warn(
-          `[step-delivery] paused enrollment=${fs.id} after permanent LINE ${getLineApiErrorStatus(err)}`,
+          `[step-delivery] paused enrollment=${fs.id} after LINE ${getLineApiErrorStatus(err)} requiring operator review`,
         );
       }
+      await recordStepDeliveryError(db, fs.id, err, deliveryContext.lineAccountId);
       // Continue with next one.
     }
   }
@@ -233,6 +247,11 @@ export async function resolveScenarioDeliveryFriend(
   return enrolledFriend.line_account_id === null ? enrolledFriend : null;
 }
 
+/** Out-parameter: what a delivery attempt resolved before it returned or threw. */
+interface StepDeliveryContext {
+  lineAccountId: string | null;
+}
+
 async function processSingleDelivery(
   db: D1Database,
   lineClient: LineClient,
@@ -246,6 +265,7 @@ async function processSingleDelivery(
     started_at: string;
   },
   workerUrl?: string,
+  context?: StepDeliveryContext,
 ): Promise<boolean> {
   // Optimistic lock: claim this delivery (prevents duplicate sends from parallel workers)
   const claimed = await claimFriendScenarioForDelivery(db, fs.id, fs.current_step_order);
@@ -284,6 +304,9 @@ async function processSingleDelivery(
     await completeFriendScenario(db, fs.id);
     return false;
   }
+  // 実際に配信するアカウント。シナリオに紐づけがあればそれ、無ければ友だちの所属。
+  const deliveryAccountId = scenarioRow.line_account_id ?? friend.line_account_id ?? null;
+  if (context) context.lineAccountId = deliveryAccountId;
 
   // Get all steps for this scenario
   const steps = await getScenarioSteps(db, fs.scenario_id);
@@ -374,14 +397,12 @@ async function processSingleDelivery(
   // Auto-wrap URLs with tracking links + bake f=<friendId> into /t links —
   // shared pipeline with the instant first-step push (immediate-first-step.ts).
   // リンクの所有アカウントは実際に配信するアカウント (= friend の account) に合わせる
-  const friendAccountId = friend.line_account_id;
-  const deliveryAccountId = scenarioRow.line_account_id ?? friendAccountId;
   const { decorateForFriendPush } = await import('./auto-track.js');
   const tracked = await decorateForFriendPush(db, resolved.messageType, expandedContent, workerUrl, {
-    lineAccountId: deliveryAccountId ?? null,
+    lineAccountId: deliveryAccountId,
     friendId: friend.id,
   });
-  const message = buildMessage(tracked.messageType, tracked.content);
+  const messages = buildMessages(tracked.messageType, tracked.content, buildMessage);
   // Resolve the correct LINE client for this friend's account
   let deliveryClient = lineClient;
   if (deliveryAccountId) {
@@ -397,13 +418,13 @@ async function processSingleDelivery(
     const { LineClient: LC } = await import('@line-crm/line-sdk');
     deliveryClient = new LC(account.channel_access_token);
   }
-  await deliveryClient.pushMessage(friend.line_user_id, [message]);
+  await deliveryClient.pushMessage(friend.line_user_id, messages);
 
   // Log what we actually pushed: variables expanded, URLs auto-tracked, AND
   // any cleanEmptyNodes() mutation or parse-failure text fallback applied by
   // buildMessage(). Use scenario_step_id to recover the original template.
   const logId = crypto.randomUUID();
-  const logPayload = messageToLogPayload(message);
+  const logPayload = messagesToLogPayload(messages, messageToLogPayload);
   await db
     .prepare(
       `INSERT INTO messages_log (id, friend_id, direction, message_type, content, broadcast_id, scenario_step_id, source, template_id_at_send, line_account_id, created_at)
@@ -426,11 +447,29 @@ async function processSingleDelivery(
 
   // 到達タグ付与 (advance / complete の後 = 再送が起きてもタグ付与は影響しない順序)
   // 失敗してもログに残すだけで配信フローは止めない。
+  // 新しくタグが付いたときだけ tag_change をイベントバスへ発火し、手動タグ付与
+  // (routes/friends.ts) と同じく automation (switch_rich_menu 等)・スコアリング・
+  // 外向き Webhook が到達タグでも動くようにする。すでに付いていた場合
+  // (INSERT OR IGNORE が no-op) は何も変わっていないので発火しない
+  // — friend-tag-attach.ts の自動付与経路と同じ規則。
   if (currentStep.on_reach_tag_id) {
     try {
-      await addTagToFriend(db, friend.id, currentStep.on_reach_tag_id);
+      const added = await addTagToFriend(db, friend.id, currentStep.on_reach_tag_id);
+      if (added) {
+        // 友だちがまだどのアカウントにも割り当てられていないときは、実際に配信した
+        // アカウントをイベントの所属にする (複数アカウント運用で automation の
+        // アカウント絞り込み・LINE アクションの認証情報が決まらなくなるのを防ぐ)。
+        // 割り当て済みならその友だち自身のアカウントが正。
+        await fireEvent(
+          db,
+          'tag_change',
+          { friendId: friend.id, eventData: { tagId: currentStep.on_reach_tag_id, action: 'add' } },
+          undefined,
+          friend.line_account_id ?? deliveryAccountId ?? undefined,
+        );
+      }
     } catch (err) {
-      console.error(`[scenario] tag attach failed step=${currentStep.id}:`, err);
+      console.error(`[scenario] reach tag attach / tag_change failed step=${currentStep.id}:`, err);
     }
   }
   return true;
