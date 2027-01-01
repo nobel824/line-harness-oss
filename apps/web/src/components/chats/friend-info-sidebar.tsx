@@ -1,7 +1,19 @@
 'use client'
 
 import { useState, useEffect } from 'react'
+import { SlidersHorizontalIcon } from '@phosphor-icons/react'
 import { api, type MileageHistoryItem, type MileageSummary } from '@/lib/api'
+import {
+  defaultChatFriendInfoSettings,
+  selectFriendMetadata,
+  selectFriendTags,
+  type ChatFriendInfoSettings,
+} from '@/lib/chat-friend-info'
+import { Button } from '@cloudflare/kumo/components/button'
+import { InputArea } from '@cloudflare/kumo/components/input'
+import ScheduledMessagesPanel from '@/components/chats/scheduled-messages-panel'
+import FriendInfoDisplaySettings from '@/components/chats/friend-info-display-settings'
+import { useStaffIsAdmin } from '@/hooks/use-staff-is-admin'
 
 interface FriendDetail {
   id: string
@@ -75,6 +87,25 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
     | { kind: 'error' }
     | { kind: 'data'; summary: MileageSummary; history: MileageHistoryItem[] }
   const [mileage, setMileage] = useState<MileageState>({ kind: 'loading' })
+  // 「友だち詳細」に出すメタ情報・タグの設定。取得できないときは既定 (すべて表示) のまま。
+  // 取得が終わるまでタグ・メタ情報は出さない (隠す設定の項目が一瞬見えないように)。
+  const [displaySettings, setDisplaySettings] = useState<ChatFriendInfoSettings>(defaultChatFriendInfoSettings)
+  const [displaySettingsLoaded, setDisplaySettingsLoaded] = useState(false)
+  const [displaySettingsOpen, setDisplaySettingsOpen] = useState(false)
+  // 設定を変えられるのは owner/admin だけ (Worker 側でも拒否する。ここは表示の出し分け)。
+  const canEditDisplay = useStaffIsAdmin()
+
+  useEffect(() => {
+    let cancelled = false
+    api.accountSettings.getChatFriendInfo().then((res) => {
+      if (!cancelled && res.success) setDisplaySettings(res.data)
+    }).catch(() => {
+      // 取得に失敗しても、既定の表示 (すべて表示) で友だち詳細を出す。
+    }).finally(() => {
+      if (!cancelled) setDisplaySettingsLoaded(true)
+    })
+    return () => { cancelled = true }
+  }, [])
 
   useEffect(() => {
     if (!friendId) {
@@ -169,11 +200,35 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
 
   if (!friendId) return null
 
+  const visibleTags = friend && displaySettingsLoaded ? selectFriendTags(friend.tags, displaySettings) : null
+  const visibleMetadata = friend && displaySettingsLoaded ? selectFriendMetadata(friend.metadata ?? {}, displaySettings) : null
+
   return (
     <div className="w-full lg:w-72 xl:w-80 2xl:w-96 lg:flex-shrink-0 bg-white border-l border-gray-200 flex flex-col overflow-hidden">
-      <div className="px-4 py-3 border-b border-gray-200 bg-gray-50">
+      <div className="px-4 py-3 border-b border-gray-200 bg-gray-50 flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold text-gray-700">友だち詳細</h3>
+        {canEditDisplay && (
+          <Button
+            type="button"
+            size="xs"
+            variant="ghost"
+            icon={SlidersHorizontalIcon}
+            onClick={() => setDisplaySettingsOpen(true)}
+          >
+            表示設定
+          </Button>
+        )}
       </div>
+      {displaySettingsOpen && (
+        <FriendInfoDisplaySettings
+          friendMetadata={friend?.metadata ?? null}
+          onClose={() => setDisplaySettingsOpen(false)}
+          onSaved={(saved) => {
+            setDisplaySettings(saved)
+            setDisplaySettingsOpen(false)
+          }}
+        />
+      )}
 
       <div className="flex-1 overflow-y-auto">
         {loading ? (
@@ -212,6 +267,7 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
               </div>
             </div>
 
+<<<<<<< HEAD
             {/* Analytics internal account flag — delivery targets are unaffected */}
             <div className="p-4">
               <label className="flex items-center justify-between gap-3 text-xs text-gray-700">
@@ -232,6 +288,10 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
               </label>
               <p className="mt-2 text-[10px] text-gray-400">分析の集計だけに反映し、配信対象は変わりません。</p>
             </div>
+=======
+            {/* 予約送信 (この友だち1人宛て) */}
+            <ScheduledMessagesPanel friendId={friend.id} isFollowing={friend.isFollowing} />
+>>>>>>> upstream/main
 
             {/* Harness Mileage — canonical user identity across LINE accounts */}
             <div className="p-4">
@@ -302,21 +362,23 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
             {onSaveNotes ? (
               <div className="p-4">
                 <h4 className="text-[11px] font-medium text-gray-500 mb-1.5">個別メモ</h4>
-                <textarea
-                  rows={3}
+                <InputArea
+                  minRows={3}
                   value={notesValue ?? ''}
-                  onChange={(e) => onNotesChange?.(e.target.value)}
+                  onValueChange={(value) => onNotesChange?.(value)}
                   placeholder="メモを入力..."
-                  className="w-full text-xs border border-gray-300 rounded-md px-2 py-1.5 bg-white focus:outline-none focus:ring-1 focus:ring-green-500 resize-none"
+                  aria-label="個別メモ"
                 />
                 <div className="mt-1.5 flex justify-end">
-                  <button
+                  <Button
                     onClick={onSaveNotes}
                     disabled={savingNotes}
-                    className="px-2.5 py-1 text-xs font-medium text-gray-600 bg-gray-100 hover:bg-gray-200 rounded-md transition-colors disabled:opacity-50"
+                    size="xs"
+                    variant="secondary"
+                    loading={savingNotes}
                   >
                     {savingNotes ? '保存中...' : 'メモ保存'}
-                  </button>
+                  </Button>
                 </div>
               </div>
             ) : chatStatus?.notes ? (
@@ -326,14 +388,16 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
               </div>
             ) : null}
 
-            {/* Tags */}
+            {/* Tags — 表示設定で選んだタグだけに絞れる */}
             <div className="p-4">
               <h4 className="text-[11px] font-medium text-gray-500 mb-1.5">タグ</h4>
-              {friend.tags.length === 0 ? (
-                <p className="text-[11px] text-gray-400 italic">タグなし</p>
+              {visibleTags && visibleTags.tags.length === 0 ? (
+                <p className="text-[11px] text-gray-400 italic">
+                  {visibleTags.hiddenCount > 0 ? '表示対象のタグなし' : 'タグなし'}
+                </p>
               ) : (
                 <div className="flex flex-wrap gap-1">
-                  {friend.tags.map((tag) => (
+                  {visibleTags?.tags.map((tag) => (
                     <span
                       key={tag.id}
                       className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-medium"
@@ -346,6 +410,9 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
                     </span>
                   ))}
                 </div>
+              )}
+              {visibleTags && visibleTags.hiddenCount > 0 && (
+                <p className="text-[10px] text-gray-400 mt-1.5">ほか {visibleTags.hiddenCount} 件は表示設定で非表示</p>
               )}
             </div>
 
@@ -370,18 +437,32 @@ export default function FriendInfoSidebar({ friendId, chatStatus, operatorName, 
               )}
             </div>
 
-            {/* Metadata custom fields */}
-            {friend.metadata && Object.keys(friend.metadata).length > 0 && (
+            {/* Metadata custom fields — 表示設定で項目・順番・表示名を選べる */}
+            {visibleMetadata && (visibleMetadata.rows.length > 0 || visibleMetadata.hiddenCount > 0) && (
               <div className="p-4">
                 <h4 className="text-[11px] font-medium text-gray-500 mb-2">友だち情報</h4>
-                <dl className="space-y-2 text-xs">
-                  {Object.entries(friend.metadata).map(([key, value]) => (
-                    <div key={key}>
-                      <dt className="text-[10px] text-gray-400 uppercase tracking-wide">{key}</dt>
-                      <dd className="text-gray-700 mt-0.5 whitespace-pre-wrap break-words">{renderValue(value)}</dd>
-                    </div>
-                  ))}
-                </dl>
+                {visibleMetadata.rows.length > 0 && (
+                  <dl className="space-y-2 text-xs">
+                    {visibleMetadata.rows.map((row) => (
+                      <div key={row.key}>
+                        <dt
+                          className={`text-[10px] text-gray-400 ${row.label === row.key ? 'uppercase tracking-wide' : ''}`}
+                          title={row.label === row.key ? undefined : row.key}
+                        >
+                          {row.label}
+                        </dt>
+                        <dd className="text-gray-700 mt-0.5 whitespace-pre-wrap break-words">
+                          {row.empty ? '-' : renderValue(row.value)}
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                )}
+                {visibleMetadata.hiddenCount > 0 && (
+                  <p className={`text-[10px] text-gray-400 ${visibleMetadata.rows.length > 0 ? 'mt-2' : ''}`}>
+                    ほか {visibleMetadata.hiddenCount} 項目は表示設定で非表示
+                  </p>
+                )}
               </div>
             )}
 
